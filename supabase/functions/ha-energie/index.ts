@@ -84,7 +84,7 @@ async function evccStatus() {
   const lp = (s.loadpoints || [])[0] || {};
   const f = s.forecast || {};
   const circuit = Object.values(s.circuits || {})[0] as { maxPower?: number; power?: number } | undefined;
-  return {
+  const uit = {
     tijd: new Date().toISOString(),
     live: {
       zon: rond(s.pvPower), huis: rond(s.homePower), net: rond(s.grid?.power), wagen: rond(lp.chargePower),
@@ -106,14 +106,43 @@ async function evccStatus() {
     // [tijd (s), W] per kwartier
     zon: (f.solar?.timeseries || []).map((p: number[] | { ts: string; val: number }) => Array.isArray(p) ? [p[0], rond(p[1])] : [Math.round(Date.parse(p.ts) / 1000), rond(p.val)]),
     zonKwh: { vandaag: rond((f.solar?.today?.energy || 0) / 1000, 1), morgen: rond((f.solar?.tomorrow?.energy || 0) / 1000, 1) },
+    prijsBron: "evcc" as "evcc" | "frank",
   };
+  // Terugval: geeft evcc geen kwartierprijzen meer voor nu of later (nettarief in evcc leeg, zoals op 29/12/2026),
+  // dan de publieke marktprijzen van Frank, omgerekend zoals de dagprijs. Zo blijven de app en het laadplan werken.
+  const nu = Date.now() / 1000;
+  if (!uit.prijzen.some((p: (number | null)[]) => p[2] != null && (p[1] as number) > nu)) {
+    const fr = await frankVooruit().catch(() => [] as [number, number, number][]);
+    if (fr.some((p) => p[1] > nu)) {
+      uit.prijzen = fr; uit.prijsBron = "frank";
+      if (uit.live.prijs == null) uit.live.prijs = fr.find((p) => p[0] <= nu && p[1] > nu)?.[2] ?? null;
+    }
+  }
+  return uit;
+}
+// Kwartierprijzen all-in voor vandaag en morgen, rechtstreeks van Frank: FACTOR × markt + VAST + TOESLAG.
+// 15 minuten bewaard per instantie, zodat een open app Frank niet bij elke verversing bevraagt.
+let frankBuffer: { tot: number; rijen: [number, number, number][] } | null = null;
+async function frankVooruit(): Promise<[number, number, number][]> {
+  if (frankBuffer && frankBuffer.tot > Date.now()) return frankBuffer.rijen;
+  const vandaag = isoDag(new Date()), per = new Map<number, number>();
+  for (const dag of [vandaag, dagPlus(vandaag, 1)]) {
+    const m = await frankMarkt(dag).catch(() => null);
+    if (m) for (const [t, v] of m) per.set(t, FACTOR * v + VAST + toeslagOp(isoDag(new Date(t * 1000))));
+  }
+  const rijen = [...per].sort((a, b) => a[0] - b[0]).map(([t, v]) => [t, t + 900, Math.round(v * 10000) / 10000] as [number, number, number]);
+  if (rijen.length) frankBuffer = { tot: Date.now() + 15 * 60_000, rijen };
+  return rijen;
 }
 
 // Net en zon per kwartier voor één dag (vandaag of gisteren), uit de 5-minutenstatistieken van HA (websocket).
 // Voor gisteren ook de prijs per kwartier: sensor.frank_current_price + dezelfde toeslag als in evcc
-// (evcc: 1,1321 × markt + 0,0159 + 0,1205; de Frank-sensor is 1,1321 × markt + 0,0159). Pas TOESLAG mee aan als evcc wijzigt.
+// (Frank-sensor = 1,1321 × markt + 0,0159). TOESLAG = certificaten + afnametarief + accijns, incl. btw, volgens de laatste factuur.
+// Factuur nov 2026: GSC 1,166 + WKK 0,371 + afname 5,636 + accijns 4,473 = 11,646 ct (aug–okt 2026: 12,05 ct). evcc in HA rekent nog met 0,1205.
 const FRANK = "sensor.frank_current_price";
-const TOESLAG = 0.1205;
+const TOESLAG = 0.1165;
+const TOESLAG_HIST: [string, number][] = [["2026-11-01", 0.1165], ["0000-01-01", 0.1205]];   // [vanaf, toeslag], nieuwste eerst
+const toeslagOp = (dag: string) => (TOESLAG_HIST.find(([van]) => dag >= van) || TOESLAG_HIST[TOESLAG_HIST.length - 1])[1];
 function middernacht(dagen: number) {
   const lokaal = new Date(new Date().toLocaleString("en-US", { timeZone: "Europe/Brussels" }));   // Deno draait in UTC
   const verschil = Date.now() - lokaal.getTime();
@@ -229,7 +258,7 @@ async function frankRuw(dag: string) {
   return (j?.data?.marketPrices?.electricityPrices || []) as { from: string; marketPrice: number }[];
 }
 async function frankDag(dag: string) {
-  const p = (await frankRuw(dag)).map((x) => FACTOR * x.marketPrice + VAST + TOESLAG).filter((v) => isFinite(v));
+  const p = (await frankRuw(dag)).map((x) => FACTOR * x.marketPrice + VAST + toeslagOp(dag)).filter((v) => isFinite(v));
   if (p.length < 92) return null;
   return { dag, gem: rond(p.reduce((a, b) => a + b, 0) / p.length, 5), min: rond(Math.min(...p), 5), max: rond(Math.max(...p), 5), kwartieren: p.length, bijgewerkt: new Date().toISOString() };
 }
@@ -557,7 +586,7 @@ async function dagkostLees(auth: string, huishouden: string, dagen: unknown) {
     try { await dagkostBij(huishouden, 12); rij = await lees(); } catch (e) { waarschuwing = e instanceof Error ? e.message : String(e); }
   }
   const euro = (x: KostRij) => {
-    const af = FACTOR * Number(x.afname_markt) + (VAST + TOESLAG) * Number(x.afname_kwh), inj = INJ_FACTOR * Number(x.injectie_markt) + INJ_VAST * Number(x.injectie_kwh);
+    const af = FACTOR * Number(x.afname_markt) + (VAST + toeslagOp(x.dag)) * Number(x.afname_kwh), inj = INJ_FACTOR * Number(x.injectie_markt) + INJ_VAST * Number(x.injectie_kwh);
     return { af, inj, netto: af - inj + VASTE_KOST_DAG };
   };
   const volledig = (x: KostRij) => x.gemeten >= x.verwacht && x.zonder_prijs === 0;
@@ -747,3 +776,4 @@ Deno.serve(async (req) => {
     return antwoord({ fout: m }, /toegang/i.test(m) ? 403 : 502);
   }
 });
+
